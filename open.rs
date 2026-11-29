@@ -1,34 +1,72 @@
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-fn read_file(path: &Path) -> io::Result<String> {
-    fs::read_to_string(path)
+const DEFAULT_PATH: [&str; 2] = ["data", "example.txt"];
+
+#[derive(Debug)]
+struct ReadError {
+    path: PathBuf,
+    source: io::Error,
 }
 
-fn build_path(parts: &[&str]) -> PathBuf {
-    parts.iter().collect()
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "failed to read {}: {}", self.path.display(), self.source)
+    }
 }
 
-fn main() -> io::Result<()> {
-    let args: Vec<String> = env::args().collect();
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
-    let file_path = if args.len() > 1 {
-        PathBuf::from(&args[1])
+fn read_file(path: &Path) -> Result<String, ReadError> {
+    fs::read_to_string(path).map_err(|source| ReadError {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn collect_paths() -> Vec<PathBuf> {
+    let paths: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
+    if paths.is_empty() {
+        vec![DEFAULT_PATH.iter().collect()]
     } else {
-        build_path(&["data", "example.txt"])
-    };
+        paths
+    }
+}
 
-    match read_file(&file_path) {
-        Ok(contents) => {
-            println!("Path: {}\n", file_path.display());
-            println!("{}", contents);
-        }
-        Err(e) => {
-            eprintln!("Failed to read {}: {}", file_path.display(), e);
+fn main() -> ExitCode {
+    let paths = collect_paths();
+    let show_headers = paths.len() > 1;
+    let mut had_error = false;
+
+    for path in &paths {
+        match read_file(path) {
+            Ok(contents) => {
+                if show_headers {
+                    println!("==> {} <==", path.display());
+                }
+                print!("{contents}");
+                if !contents.ends_with('\n') {
+                    println!();
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_error = true;
+            }
         }
     }
 
-    Ok(())
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
