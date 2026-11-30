@@ -1,62 +1,46 @@
 use std::io::{self, Write};
+use std::str::FromStr;
 
-fn read_number<T: std::str::FromStr>() -> T {
+fn prompt<T: FromStr>(msg: &str) -> T {
     let mut input = String::new();
+    let mut msg = msg;
     loop {
+        print!("{msg}");
+        io::stdout().flush().unwrap();
         input.clear();
         io::stdin().read_line(&mut input).unwrap();
-        if let Ok(value) = input.trim().parse::<T>() {
+        if let Ok(value) = input.trim().parse() {
             return value;
         }
-        print!("Invalid input, try again: ");
-        io::stdout().flush().unwrap();
+        msg = "Invalid input, try again: ";
     }
 }
 
-fn mcin() {
-    println!("--- Addition ---");
-    print!("Enter first integer: ");
-    io::stdout().flush().unwrap();
-    let num1: i32 = read_number();
-
-    print!("Enter second integer: ");
-    io::stdout().flush().unwrap();
-    let num2: i32 = read_number();
-
-    let sum = num1 + num2;
-    println!("Result: {}", sum);
-
-    println!("\n---------------------\n");
-
-    println!("--- Subtraction ---");
-    print!("Enter first number: ");
-    io::stdout().flush().unwrap();
-    let num3: f64 = read_number();
-
-    print!("Enter second number: ");
-    io::stdout().flush().unwrap();
-    let num4: f64 = read_number();
-
-    let difference = num3 - num4;
-    println!("Result: {:.2}", difference);
-
-    println!("\n---------------------\n");
-
-    println!("--- Multiplication ---");
-    let product = num3 * num4;
-    println!("Result: {:.2}", product);
-
-    println!("\n---------------------\n");
-
-    println!("--- Division ---");
-    if num4 != 0.0 {
-        let quotient = num3 / num4;
-        println!("Result: {:.2}", quotient);
-    } else {
-        println!("Division by zero is not allowed");
-    }
+fn section(title: &str) {
+    println!("\n--- {title} ---");
 }
 
 fn main() {
-    mcin();
+    section("Addition");
+    let a: i32 = prompt("Enter first integer: ");
+    let b: i32 = prompt("Enter second integer: ");
+    match a.checked_add(b) {
+        Some(sum) => println!("Result: {sum}"),
+        None => println!("Result overflows i32"),
+    }
+
+    section("Subtraction");
+    let x: f64 = prompt("Enter first number: ");
+    let y: f64 = prompt("Enter second number: ");
+    println!("Result: {:.2}", x - y);
+
+    section("Multiplication");
+    println!("Result: {:.2}", x * y);
+
+    section("Division");
+    if y == 0.0 {
+        println!("Division by zero is not allowed");
+    } else {
+        println!("Result: {:.2}", x / y);
+    }
 }
