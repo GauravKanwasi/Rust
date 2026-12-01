@@ -1,318 +1,282 @@
 use std::{
-    collections::HashMap,
-    fmt,
-    fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-// ─── Thread Pool ──────────────────────────────────────────────────────────────
+const ADDR: &str = "127.0.0.1:7878";
+const THREADS: usize = 4;
+const MAX_BODY: usize = 8 * 1024;
+const MAX_NOTE_CHARS: usize = 500;
+
+// ─── Thread pool ──────────────────────────────────────────────────────────────
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-struct ThreadPool {
-    workers: Vec<Worker>,
-    sender: std::sync::mpsc::Sender<Job>,
-}
-
-impl ThreadPool {
-    fn new(size: usize) -> Self {
-        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let workers = (0..size)
-            .map(|id| Worker::new(id, Arc::clone(&receiver)))
-            .collect();
-        ThreadPool { workers, sender }
-    }
-
-    fn execute<F: FnOnce() + Send + 'static>(&self, f: F) {
-        self.sender.send(Box::new(f)).expect("Thread pool send failed");
-    }
-}
-
-struct Worker {
-    id: usize,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl Worker {
-    fn new(id: usize, receiver: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>) -> Self {
-        let thread = thread::spawn(move || loop {
-            let job = receiver.lock().unwrap().recv();
-            match job {
-                Ok(job) => {
-                    println!("[worker {id}] handling request");
-                    job();
-                }
-                Err(_) => {
-                    println!("[worker {id}] shutting down");
-                    break;
-                }
+fn spawn_pool(size: usize) -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..size {
+        let rx = Arc::clone(&rx);
+        thread::spawn(move || {
+            // The lock is released right after recv(), before the job runs.
+            while let Ok(job) = rx.lock().unwrap().recv() {
+                job();
             }
         });
-        Worker { id, thread: Some(thread) }
     }
+    tx
 }
 
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
-        for worker in &mut self.workers {
-            if let Some(t) = worker.thread.take() {
-                t.join().ok();
-            }
-        }
+// ─── State ────────────────────────────────────────────────────────────────────
+
+struct State {
+    start: Instant,
+    hits: AtomicU64,
+    notes: Mutex<Vec<(u64, String)>>, // (unix timestamp, text)
+}
+
+impl State {
+    fn new() -> Self {
+        Self { start: Instant::now(), hits: AtomicU64::new(0), notes: Mutex::new(Vec::new()) }
+    }
+
+    fn add_note(&self, text: String) {
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.notes.lock().unwrap().push((ts, text));
     }
 }
 
 // ─── HTTP ─────────────────────────────────────────────────────────────────────
 
-#[derive(Debug)]
 struct Request {
     method: String,
     path: String,
-    headers: HashMap<String, String>,
     body: String,
 }
 
-struct Response {
-    status: u16,
-    reason: &'static str,
-    content_type: &'static str,
-    body: String,
-}
-
-impl Response {
-    fn ok(body: impl Into<String>, content_type: &'static str) -> Self {
-        Self { status: 200, reason: "OK", content_type, body: body.into() }
-    }
-    fn not_found() -> Self {
-        Self { status: 404, reason: "Not Found", content_type: "text/plain", body: "404 Not Found".into() }
-    }
-    fn method_not_allowed() -> Self {
-        Self { status: 405, reason: "Method Not Allowed", content_type: "text/plain", body: "405 Method Not Allowed".into() }
-    }
-
-    fn send(self, stream: &mut TcpStream) {
-        let bytes = self.body.len();
-        let raw = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            self.status, self.reason, self.content_type, bytes, self.body
-        );
-        stream.write_all(raw.as_bytes()).ok();
-    }
-}
-
-fn parse_request(stream: &TcpStream) -> Option<Request> {
+fn read_request(stream: &TcpStream) -> Option<Request> {
     let mut reader = BufReader::new(stream);
-    let mut first_line = String::new();
-    reader.read_line(&mut first_line).ok()?;
-    let mut parts = first_line.trim().splitn(3, ' ');
+    let mut line = String::new();
+
+    reader.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
     let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
+    let path = parts.next()?.split('?').next()?.to_string();
 
-    let mut headers = HashMap::new();
+    // Headers: we only care about Content-Length.
+    let mut content_length: usize = 0;
     loop {
-        let mut line = String::new();
+        line.clear();
         reader.read_line(&mut line).ok()?;
-        let line = line.trim().to_string();
-        if line.is_empty() { break; }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+        let header = line.trim();
+        if header.is_empty() {
+            break;
         }
-    }
-
-    let body = if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        let mut buf = vec![0u8; len];
-        use std::io::Read;
-        reader.read_exact(&mut buf).ok()?;
-        String::from_utf8_lossy(&buf).into_owned()
-    } else { String::new() };
-
-    Some(Request { method, path, headers, body })
-}
-
-// ─── State ────────────────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-struct AppState {
-    start: Instant,
-    hits: Arc<Mutex<u64>>,
-    notes: Arc<Mutex<Vec<(u64, String)>>>,  // (timestamp, text)
-}
-
-impl AppState {
-    fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            hits: Arc::new(Mutex::new(0)),
-            notes: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-    fn uptime(&self) -> Duration { self.start.elapsed() }
-    fn inc_hits(&self) -> u64 { let mut h = self.hits.lock().unwrap(); *h += 1; *h }
-    fn add_note(&self, text: String) {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        self.notes.lock().unwrap().push((ts, text));
-    }
-    fn get_notes(&self) -> Vec<(u64, String)> { self.notes.lock().unwrap().clone() }
-}
-
-// ─── Router ───────────────────────────────────────────────────────────────────
-
-fn router(req: &Request, state: &AppState) -> Response {
-    let hits = state.inc_hits();
-    let path = req.path.split('?').next().unwrap_or("/");
-
-    match (req.method.as_str(), path) {
-        ("GET", "/") => Response::ok(home_page(state, hits), "text/html"),
-        ("GET", "/status") => Response::ok(status_json(state, hits), "application/json"),
-        ("GET", "/notes") => Response::ok(notes_page(state), "text/html"),
-        ("POST", "/notes") => {
-            if req.body.trim().is_empty() {
-                Response::ok("<p>Empty note ignored.</p>", "text/html")
-            } else {
-                state.add_note(req.body.trim().to_string());
-                Response::ok(notes_page(state), "text/html")
+        if let Some((key, value)) = header.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok()?;
             }
         }
-        ("GET", _) => Response::not_found(),
-        _ => Response::method_not_allowed(),
     }
+
+    if content_length > MAX_BODY {
+        return None;
+    }
+    let mut buf = vec![0u8; content_length];
+    reader.read_exact(&mut buf).ok()?;
+
+    Some(Request { method, path, body: String::from_utf8_lossy(&buf).into_owned() })
 }
 
-// ─── HTML Views ───────────────────────────────────────────────────────────────
-
-fn html_shell(title: &str, body: &str) -> String {
-    format!(r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{title}</title>
-  <style>
-    *{{box-sizing:border-box;margin:0;padding:0}}
-    body{{font-family:'Segoe UI',system-ui,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh;padding:2rem}}
-    h1{{color:#38bdf8;margin-bottom:.5rem}}
-    h2{{color:#7dd3fc;margin:1.5rem 0 .75rem}}
-    nav a{{color:#94a3b8;text-decoration:none;margin-right:1.5rem;font-size:.9rem}}
-    nav a:hover{{color:#38bdf8}}
-    .card{{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.5rem;margin-top:1.5rem}}
-    .badge{{display:inline-block;background:#0ea5e9;color:#fff;border-radius:99px;padding:2px 10px;font-size:.75rem;font-weight:600}}
-    .stat{{display:flex;justify-content:space-between;padding:.4rem 0;border-bottom:1px solid #334155}}
-    .stat:last-child{{border:none}}
-    form{{display:flex;gap:.5rem;margin-top:.75rem}}
-    input[type=text]{{flex:1;background:#0f172a;border:1px solid #475569;color:#e2e8f0;border-radius:6px;padding:.5rem .75rem;font-size:.95rem}}
-    input[type=text]:focus{{outline:none;border-color:#38bdf8}}
-    button{{background:#0ea5e9;color:#fff;border:none;border-radius:6px;padding:.5rem 1.2rem;cursor:pointer;font-weight:600}}
-    button:hover{{background:#0284c7}}
-    .note{{background:#0f172a;border-left:3px solid #38bdf8;border-radius:4px;padding:.6rem .9rem;margin-bottom:.5rem;font-size:.9rem}}
-    .note time{{color:#64748b;font-size:.75rem;display:block;margin-bottom:.2rem}}
-    code{{background:#334155;padding:2px 6px;border-radius:4px;font-size:.85rem}}
-  </style>
-</head>
-<body>
-  <nav style="margin-bottom:1.5rem">
-    <a href="/">🏠 Home</a>
-    <a href="/notes">📝 Notes</a>
-    <a href="/status">📊 JSON Status</a>
-  </nav>
-  {body}
-</body>
-</html>"#)
+fn http(status: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
-fn home_page(state: &AppState, hits: u64) -> String {
-    let up = state.uptime();
-    let secs = up.as_secs();
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    let body = format!(r#"
-<h1>⚙️ Rust HTTP Server</h1>
-<p style="color:#64748b;margin-bottom:.5rem">Zero dependencies · std-only · multi-threaded</p>
-<span class="badge">RUNNING</span>
-
-<div class="card">
-  <h2>Server Stats</h2>
-  <div class="stat"><span>Uptime</span><strong>{h:02}:{m:02}:{s:02}</strong></div>
-  <div class="stat"><span>Total Requests</span><strong>{hits}</strong></div>
-  <div class="stat"><span>Worker Threads</span><strong>4</strong></div>
-  <div class="stat"><span>Bind Address</span><code>127.0.0.1:7878</code></div>
-</div>
-
-<div class="card">
-  <h2>Routes</h2>
-  <div class="stat"><code>GET /</code><span>This page</span></div>
-  <div class="stat"><code>GET /notes</code><span>View &amp; post notes</span></div>
-  <div class="stat"><code>POST /notes</code><span>Add a note (body = text)</span></div>
-  <div class="stat"><code>GET /status</code><span>JSON health check</span></div>
-</div>"#);
-    html_shell("Rust Server", &body)
+fn redirect(to: &str) -> String {
+    format!("HTTP/1.1 303 See Other\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }
 
-fn notes_page(state: &AppState) -> String {
-    let notes = state.get_notes();
-    let list = if notes.is_empty() {
-        "<p style='color:#64748b'>No notes yet.</p>".to_string()
-    } else {
-        notes.iter().rev().map(|(ts, text)| {
-            format!("<div class='note'><time>unix:{ts}</time>{}</div>", html_escape(text))
-        }).collect::<Vec<_>>().join("\n")
-    };
-    let body = format!(r#"
-<h1>📝 Notes</h1>
-<div class="card">
-  <h2>Add a Note</h2>
-  <form method="POST" action="/notes">
-    <input type="text" name="note" placeholder="Type something…" autocomplete="off">
-    <button type="submit">Post</button>
-  </form>
-</div>
-<div class="card">
-  <h2>All Notes ({} total)</h2>
-  {list}
-</div>"#, notes.len());
-    html_shell("Notes — Rust Server", &body)
+// ─── Form helpers ─────────────────────────────────────────────────────────────
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn status_json(state: &AppState, hits: u64) -> String {
-    let up = state.uptime().as_secs();
-    let note_count = state.notes.lock().unwrap().len();
-    format!(r#"{{"status":"ok","uptime_secs":{up},"total_requests":{hits},"note_count":{note_count},"threads":4}}"#)
+fn form_value(body: &str, key: &str) -> Option<String> {
+    body.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| url_decode(v))
+    })
 }
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+// ─── Router ───────────────────────────────────────────────────────────────────
+
+fn route(req: &Request, state: &State) -> String {
+    let hits = state.hits.fetch_add(1, Ordering::Relaxed) + 1;
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => http("200 OK", "text/html", &home_page(state, hits)),
+        ("GET", "/notes") => http("200 OK", "text/html", &notes_page(state)),
+        ("GET", "/status") => http("200 OK", "application/json", &status_json(state, hits)),
+        ("POST", "/notes") => {
+            if let Some(note) = form_value(&req.body, "note") {
+                let note: String = note.trim().chars().take(MAX_NOTE_CHARS).collect();
+                if !note.is_empty() {
+                    state.add_note(note);
+                }
+            }
+            // Redirect so refreshing the page doesn't re-submit the form.
+            redirect("/notes")
+        }
+        ("GET", _) => http("404 Not Found", "text/plain", "404 Not Found"),
+        _ => http("405 Method Not Allowed", "text/plain", "405 Method Not Allowed"),
+    }
+}
+
+// ─── Views ────────────────────────────────────────────────────────────────────
+
+const STYLE: &str = "
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem;max-width:720px;margin:auto}
+h1{color:#38bdf8;margin-bottom:1rem}
+h2{color:#7dd3fc;margin-bottom:.75rem}
+nav{margin-bottom:1.5rem}
+nav a{color:#94a3b8;text-decoration:none;margin-right:1.5rem}
+nav a:hover{color:#38bdf8}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.5rem;margin-top:1.5rem}
+.row{display:flex;justify-content:space-between;padding:.4rem 0;border-bottom:1px solid #334155}
+.row:last-child{border:none}
+form{display:flex;gap:.5rem}
+input{flex:1;background:#0f172a;border:1px solid #475569;color:#e2e8f0;border-radius:6px;padding:.5rem .75rem}
+button{background:#0ea5e9;color:#fff;border:none;border-radius:6px;padding:.5rem 1.2rem;cursor:pointer;font-weight:600}
+.note{background:#0f172a;border-left:3px solid #38bdf8;border-radius:4px;padding:.6rem .9rem;margin-bottom:.5rem}
+.note time{color:#64748b;font-size:.75rem;display:block}
+.muted{color:#64748b}
+";
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title}</title><style>{STYLE}</style></head><body>\
+         <nav><a href=\"/\">Home</a><a href=\"/notes\">Notes</a><a href=\"/status\">Status</a></nav>\
+         {body}</body></html>"
+    )
+}
+
+fn home_page(state: &State, hits: u64) -> String {
+    let s = state.start.elapsed().as_secs();
+    let body = format!(
+        "<h1>Rust HTTP Server</h1>
+         <div class=\"card\">
+           <h2>Stats</h2>
+           <div class=\"row\"><span>Uptime</span><strong>{:02}:{:02}:{:02}</strong></div>
+           <div class=\"row\"><span>Requests</span><strong>{hits}</strong></div>
+           <div class=\"row\"><span>Threads</span><strong>{THREADS}</strong></div>
+           <div class=\"row\"><span>Address</span><strong>{ADDR}</strong></div>
+         </div>",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60
+    );
+    page("Rust Server", &body)
+}
+
+fn notes_page(state: &State) -> String {
+    let notes = state.notes.lock().unwrap();
+    let list = if notes.is_empty() {
+        "<p class=\"muted\">No notes yet.</p>".to_string()
+    } else {
+        notes
+            .iter()
+            .rev()
+            .map(|(ts, text)| {
+                let t = ts % 86400;
+                format!(
+                    "<div class=\"note\"><time>{:02}:{:02}:{:02} UTC</time>{}</div>",
+                    t / 3600,
+                    (t % 3600) / 60,
+                    t % 60,
+                    html_escape(text)
+                )
+            })
+            .collect::<String>()
+    };
+    let body = format!(
+        "<h1>Notes</h1>
+         <div class=\"card\">
+           <form method=\"POST\" action=\"/notes\">
+             <input type=\"text\" name=\"note\" placeholder=\"Type something…\" autocomplete=\"off\" required>
+             <button type=\"submit\">Post</button>
+           </form>
+         </div>
+         <div class=\"card\"><h2>All notes ({})</h2>{list}</div>",
+        notes.len()
+    );
+    page("Notes", &body)
+}
+
+fn status_json(state: &State, hits: u64) -> String {
+    format!(
+        "{{\"status\":\"ok\",\"uptime_secs\":{},\"total_requests\":{hits},\"note_count\":{},\"threads\":{THREADS}}}",
+        state.start.elapsed().as_secs(),
+        state.notes.lock().unwrap().len()
+    )
+}
+
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 fn main() {
-    let addr = "127.0.0.1:7878";
-    let listener = TcpListener::bind(addr).expect("Failed to bind");
-    let pool = ThreadPool::new(4);
-    let state = AppState::new();
+    let listener = TcpListener::bind(ADDR).expect("Failed to bind");
+    let pool = spawn_pool(THREADS);
+    let state = Arc::new(State::new());
 
-    println!("🦀 Rust HTTP Server");
-    println!("   Listening on http://{addr}");
-    println!("   Press Ctrl+C to stop\n");
+    println!("Listening on http://{ADDR}  (Ctrl+C to stop)");
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut stream) => {
-                let state = state.clone();
-                pool.execute(move || {
-                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-                    if let Some(req) = parse_request(&stream) {
-                        println!("  {} {}", req.method, req.path);
-                        let response = router(&req, &state);
-                        response.send(&mut stream);
-                    }
-                });
+    for stream in listener.incoming().flatten() {
+        let state = Arc::clone(&state);
+        let job = move || {
+            let mut stream = stream;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            if let Some(req) = read_request(&stream) {
+                println!("{} {}", req.method, req.path);
+                stream.write_all(route(&req, &state).as_bytes()).ok();
             }
-            Err(e) => eprintln!("Connection error: {e}"),
-        }
+        };
+        pool.send(Box::new(job)).expect("Thread pool is down");
     }
 }
