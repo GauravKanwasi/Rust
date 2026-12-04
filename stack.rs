@@ -1,10 +1,12 @@
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::str::FromStr;
 
 const CAPACITY: usize = 5;
 
-#[derive(Debug, PartialEq, Eq)]
+const MENU: &str = "\n1 Push\n2 Pop\n3 Peek\n4 Is Empty\n5 Is Full\n6 Size\n7 Display\n8 Exit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackError {
     Overflow,
     Underflow,
@@ -13,15 +15,15 @@ enum StackError {
 impl fmt::Display for StackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StackError::Overflow => write!(f, "Stack Overflow"),
-            StackError::Underflow => write!(f, "Stack Underflow"),
+            Self::Overflow => write!(f, "Stack Overflow"),
+            Self::Underflow => write!(f, "Stack Underflow"),
         }
     }
 }
 
 impl std::error::Error for StackError {}
 
-/// A fixed-capacity stack. Pure data structure: no printing, no I/O.
+#[derive(Debug, Clone)]
 struct Stack<T> {
     data: Vec<T>,
     capacity: usize,
@@ -63,83 +65,129 @@ impl<T> Stack<T> {
         self.data.len()
     }
 
-    /// Iterates from the top of the stack to the bottom.
     fn iter_top_down(&self) -> impl Iterator<Item = &T> {
         self.data.iter().rev()
     }
 }
 
-/// Prompts until the user enters a valid `T`.
-/// Returns `Ok(None)` on EOF (e.g. Ctrl-D) so the program can exit cleanly.
-fn prompt<T: FromStr>(message: &str) -> io::Result<Option<T>> {
-    let stdin = io::stdin();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Push,
+    Pop,
+    Peek,
+    IsEmpty,
+    IsFull,
+    Size,
+    Display,
+    Exit,
+}
+
+impl TryFrom<u32> for Command {
+    type Error = ();
+
+    fn try_from(n: u32) -> Result<Self, ()> {
+        Ok(match n {
+            1 => Self::Push,
+            2 => Self::Pop,
+            3 => Self::Peek,
+            4 => Self::IsEmpty,
+            5 => Self::IsFull,
+            6 => Self::Size,
+            7 => Self::Display,
+            8 => Self::Exit,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Returns `Ok(None)` on EOF so the caller can exit cleanly.
+fn prompt<T: FromStr>(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    message: &str,
+) -> io::Result<Option<T>> {
     loop {
-        print!("{message}");
-        io::stdout().flush()?;
+        write!(output, "{message}")?;
+        output.flush()?;
 
         let mut line = String::new();
-        if stdin.read_line(&mut line)? == 0 {
+        if input.read_line(&mut line)? == 0 {
             return Ok(None);
         }
         match line.trim().parse() {
             Ok(value) => return Ok(Some(value)),
-            Err(_) => println!("Invalid input, please try again."),
+            Err(_) => writeln!(output, "Invalid input, please try again.")?,
         }
     }
 }
 
-const MENU: &str = "\n1 Push\n2 Pop\n3 Peek\n4 Is Empty\n5 Is Full\n6 Size\n7 Display\n8 Exit";
-
-fn main() -> io::Result<()> {
-    let mut stack: Stack<i32> = Stack::new(CAPACITY);
-
+fn run(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    stack: &mut Stack<i32>,
+) -> io::Result<()> {
     loop {
-        println!("{MENU}");
-        let Some(choice) = prompt::<u32>("Enter Choice: ")? else {
-            break;
+        writeln!(output, "{MENU}")?;
+
+        let Some(choice) = prompt::<u32>(input, output, "Enter Choice: ")? else {
+            return Ok(());
+        };
+        let Ok(command) = Command::try_from(choice) else {
+            writeln!(output, "Invalid Choice")?;
+            continue;
         };
 
-        match choice {
-            1 => {
-                let Some(value) = prompt::<i32>("Enter Value: ")? else {
-                    break;
+        match command {
+            Command::Push => {
+                let Some(value) = prompt::<i32>(input, output, "Enter Value: ")? else {
+                    return Ok(());
                 };
                 match stack.push(value) {
-                    Ok(()) => println!("Pushed {value}"),
-                    Err(e) => println!("{e}"),
+                    Ok(()) => writeln!(output, "Pushed {value}")?,
+                    Err(e) => writeln!(output, "{e}")?,
                 }
             }
-            2 => match stack.pop() {
-                Ok(value) => println!("Popped {value}"),
-                Err(e) => println!("{e}"),
+            Command::Pop => match stack.pop() {
+                Ok(value) => writeln!(output, "Popped {value}")?,
+                Err(e) => writeln!(output, "{e}")?,
             },
-            3 => match stack.peek() {
-                Some(value) => println!("Top Element {value}"),
-                None => println!("Stack is Empty"),
+            Command::Peek => match stack.peek() {
+                Some(value) => writeln!(output, "Top Element {value}")?,
+                None => writeln!(output, "Stack is Empty")?,
             },
-            4 => println!("{}", stack.is_empty()),
-            5 => println!("{}", stack.is_full()),
-            6 => println!("Stack Size {}", stack.len()),
-            7 => {
+            Command::IsEmpty => writeln!(output, "{}", stack.is_empty())?,
+            Command::IsFull => writeln!(output, "{}", stack.is_full())?,
+            Command::Size => writeln!(output, "Stack Size {}", stack.len())?,
+            Command::Display => {
                 if stack.is_empty() {
-                    println!("Stack is Empty");
+                    writeln!(output, "Stack is Empty")?;
                 } else {
                     for value in stack.iter_top_down() {
-                        println!("{value}");
+                        writeln!(output, "{value}")?;
                     }
                 }
             }
-            8 => break,
-            _ => println!("Invalid Choice"),
+            Command::Exit => return Ok(()),
         }
     }
+}
 
-    Ok(())
+fn main() -> io::Result<()> {
+    let mut stack = Stack::new(CAPACITY);
+    run(&mut io::stdin().lock(), &mut io::stdout().lock(), &mut stack)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn session(script: &str, capacity: usize) -> String {
+        let mut stack = Stack::new(capacity);
+        let mut out = Vec::new();
+        run(&mut Cursor::new(script), &mut out, &mut stack).unwrap();
+        String::from_utf8(out).unwrap()
+    }
 
     #[test]
     fn push_pop_lifo() {
@@ -166,5 +214,54 @@ mod tests {
         s.push(7).unwrap();
         assert_eq!(s.peek(), Some(&7));
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn zero_capacity_is_always_full() {
+        let mut s = Stack::new(0);
+        assert!(s.is_full());
+        assert_eq!(s.push(1), Err(StackError::Overflow));
+    }
+
+    #[test]
+    fn display_goes_top_down() {
+        let mut s = Stack::new(3);
+        s.push(1).unwrap();
+        s.push(2).unwrap();
+        assert_eq!(s.iter_top_down().copied().collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn command_parsing() {
+        assert_eq!(Command::try_from(1), Ok(Command::Push));
+        assert_eq!(Command::try_from(8), Ok(Command::Exit));
+        assert_eq!(Command::try_from(0), Err(()));
+        assert_eq!(Command::try_from(9), Err(()));
+    }
+
+    #[test]
+    fn session_push_then_pop() {
+        let out = session("1\n5\n2\n8\n", 3);
+        assert!(out.contains("Pushed 5"));
+        assert!(out.contains("Popped 5"));
+    }
+
+    #[test]
+    fn session_reports_overflow() {
+        let out = session("1\n1\n1\n2\n8\n", 1);
+        assert!(out.contains("Stack Overflow"));
+    }
+
+    #[test]
+    fn session_retries_bad_input() {
+        let out = session("abc\n9\n8\n", 3);
+        assert!(out.contains("Invalid input, please try again."));
+        assert!(out.contains("Invalid Choice"));
+    }
+
+    #[test]
+    fn session_exits_cleanly_on_eof() {
+        assert!(session("", 3).contains("Enter Choice"));
+        assert!(session("1\n", 3).contains("Enter Value"));
     }
 }
