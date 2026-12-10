@@ -1,38 +1,58 @@
-use std::io;
 
-fn read_line(prompt: &str) -> String {
-    println!("{}", prompt);
+use std::io::{self, Write};
+
+fn read_number() -> Option<i64> {
     let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .expect("Failed to read input");
-    input.trim().to_string()
+
+    print!("Enter a number (or 'quit' to exit): ");
+    io::stdout().flush().ok()?;
+    io::stdin().read_line(&mut input).ok()?;
+
+    let input = input.trim();
+
+    if input.eq_ignore_ascii_case("quit") {
+        return None;
+    }
+
+    match input.parse::<i64>() {
+        Ok(number) => Some(number),
+        Err(_) => {
+            println!("Invalid input. Please enter a valid integer.\n");
+            read_number()
+        }
+    }
 }
 
-fn parse_number(input: &str) -> Result<i64, String> {
-    input.parse::<i64>().map_err(|_| format!("'{}' is not a valid integer", input))
+fn display_number(number: i64) {
+    println!("\n┌──────────────────────────────────┐");
+    println!("│          NUMBER ANALYZER         │");
+    println!("├──────────────────────────────────┤");
+    println!("│ Number      : {:>20} │", number);
+
+    match number.checked_mul(number) {
+        Some(value) => println!("│ Squared     : {:>20} │", value),
+        None => println!("│ Squared     : {:>20} │", "Overflow"),
+    }
+
+    match number.checked_mul(2) {
+        Some(value) => println!("│ Doubled     : {:>20} │", value),
+        None => println!("│ Doubled     : {:>20} │", "Overflow"),
+    }
+
+    println!("│ Even        : {:>20} │", if number % 2 == 0 { "Yes" } else { "No" });
+    println!("│ Positive    : {:>20} │", if number > 0 { "Yes" } else { "No" });
+    println!("│ Negative    : {:>20} │", if number < 0 { "Yes" } else { "No" });
+    println!("│ Zero        : {:>20} │", if number == 0 { "Yes" } else { "No" });
+    println!("└──────────────────────────────────┘\n");
 }
 
 fn main() {
-    loop {
-        let input = read_line("Enter a number (or 'quit' to exit):");
+    println!("Welcome to Rust Number Analyzer!");
+    println!("Type 'quit' whenever you want to exit.\n");
 
-        if input.eq_ignore_ascii_case("quit") {
-            println!("Goodbye!");
-            break;
-        }
-
-        match parse_number(&input) {
-            Ok(number) => {
-                println!("┌─────────────────────────────┐");
-                println!("│ Number     : {:>15} │", number);
-                println!("│ Squared    : {:>15} │", number.pow(2));
-                println!("│ Doubled    : {:>15} │", number * 2);
-                println!("│ Is Even    : {:>15} │", number % 2 == 0);
-                println!("│ Is Positive: {:>15} │", number > 0);
-                println!("└─────────────────────────────┘");
-            }
-            Err(e) => println!("Error: {}", e),
-        }
+    while let Some(number) = read_number() {
+        display_number(number);
     }
+
+    println!("\nGoodbye!");
 }
