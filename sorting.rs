@@ -1,39 +1,59 @@
+use std::cmp::Reverse;
+use std::fmt;
 use std::io;
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Debug)]
 struct User {
     name: String,
     age: u32,
 }
 
-fn main() {
-    let mut numbers = vec![42, 7, 19, 73, 3, 25];
-    println!("Original: {:?}", numbers);
+impl User {
+    fn new(name: impl Into<String>, age: u32) -> Self {
+        Self { name: name.into(), age }
+    }
+}
 
-    numbers.sort();
-    println!("Ascending: {:?}", numbers);
+impl fmt::Display for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.name, self.age)
+    }
+}
 
-    numbers.reverse();
-    println!("Descending: {:?}", numbers);
+fn main() -> io::Result<()> {
+    let mut numbers = [42, 7, 19, 73, 3, 25];
+    println!("Original: {numbers:?}");
 
-    let mut users = vec![
-        User { name: "Gaurav".to_string(), age: 30 },
-        User { name: "Amit".to_string(), age: 25 },
-        User { name: "Neha".to_string(), age: 28 },
+    numbers.sort_unstable();
+    println!("Ascending: {numbers:?}");
+
+    numbers.sort_unstable_by_key(|&n| Reverse(n));
+    println!("Descending: {numbers:?}");
+
+    let mut users = [
+        User::new("Gaurav", 30),
+        User::new("Amit", 25),
+        User::new("Neha", 28),
     ];
+    users.sort_by_key(|user| user.age);
 
-    users.sort_by_key(|u| u.age);
-    println!("\nUsers sorted by age: {:?}", users);
+    println!("\nUsers sorted by age:");
+    for user in &users {
+        println!("  {user}");
+    }
 
     println!("\nEnter words separated by spaces:");
-
     let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .expect("Failed to read line");
+    io::stdin().read_line(&mut input)?;
 
     let mut words: Vec<&str> = input.split_whitespace().collect();
-    words.sort_unstable();
 
-    println!("Sorted input: {:?}", words);
+    if words.is_empty() {
+        println!("No words entered.");
+    } else {
+        words.sort_unstable_by_key(|word| word.to_lowercase());
+        println!("Sorted input: {}", words.join(" "));
+    }
+
+    Ok(())
 }
