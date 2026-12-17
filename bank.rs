@@ -1,355 +1,112 @@
-
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, io::{self, Write}, time::{SystemTime, UNIX_EPOCH}};
 
 const FILE: &str = "rustbank.dat";
 const TEMP: &str = "rustbank.tmp";
-const BACKUP: &str = "rustbank.bak";
-const MAX_BALANCE: u64 = 100_000_000_000;
+const MAX: u64 = 100_000_000_000; // in paise
 
-#[derive(Clone)]
-struct Transaction {
-    deposit: bool,
-    amount: u64,
-    balance: u64,
-    time: u64,
-}
+type Tx = (bool, u64, u64); // (is_deposit, amount, timestamp)
 
-#[derive(Clone, Default)]
-struct Account {
-    balance: u64,
-    history: Vec<Transaction>,
-}
+fn money(v: u64) -> String { format!("₹{}.{:02}", v / 100, v % 100) }
 
-fn money(value: u128) -> String {
-    format!("₹{}.{:02}", value / 100, value % 100)
-}
-
-fn parse_amount(input: &str) -> Result<u64, String> {
-    let input = input.trim();
-
-    if input.is_empty() || input.starts_with('-') {
-        return Err("Invalid amount".into());
+fn parse_amount(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (w, f) = s.split_once('.').unwrap_or((s, ""));
+    if w.is_empty() || f.len() > 2 || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let paise: u64 = format!("{:0<2}", f).parse().ok()?;
+    let amt = w.parse::<u64>().ok()?.checked_mul(100)?.checked_add(paise)?;
+    (1..=MAX).contains(&amt).then_some(amt)
+}
 
-    let (whole, fraction) = input.split_once('.').unwrap_or((input, ""));
+fn apply(bal: u64, dep: bool, amt: u64) -> Option<u64> {
+    if dep { bal.checked_add(amt) } else { bal.checked_sub(amt) }.filter(|&b| b <= MAX)
+}
 
-    if whole.is_empty()
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || fraction.len() > 2
-    {
-        return Err("Enter a valid amount (e.g. 100 or 100.50)".into());
-    }
+fn balance(h: &[Tx]) -> u64 {
+    h.iter().fold(0, |b, &(d, a, _)| apply(b, d, a).unwrap_or(b))
+}
 
-    let rupees: u64 = whole.parse().map_err(|_| "Amount too large")?;
-
-    let paise: u64 = match fraction.len() {
-        0 => 0,
-        1 => fraction.parse::<u64>().unwrap() * 10,
-        2 => fraction.parse().map_err(|_| "Invalid amount")?,
-        _ => unreachable!(),
+fn load() -> io::Result<Vec<Tx>> {
+    let data = match fs::read_to_string(FILE) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
     };
-
-    let amount = rupees
-        .checked_mul(100)
-        .and_then(|v| v.checked_add(paise))
-        .ok_or("Amount too large")?;
-
-    if amount == 0 || amount > MAX_BALANCE {
-        return Err("Amount must be between ₹0.01 and ₹1,000,000,000".into());
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "Corrupted database");
+    let (mut h, mut bal) = (vec![], 0);
+    for line in data.lines() {
+        let p: Vec<&str> = line.split('|').collect();
+        let [k, a, t] = p[..] else { return Err(bad()) };
+        if k != "D" && k != "W" { return Err(bad()); }
+        let a: u64 = a.parse().map_err(|_| bad())?;
+        let t: u64 = t.parse().map_err(|_| bad())?;
+        bal = apply(bal, k == "D", a).ok_or_else(bad)?;
+        h.push((k == "D", a, t));
     }
-
-    Ok(amount)
+    Ok(h)
 }
 
-impl Account {
-    fn apply(&mut self, deposit: bool, amount: u64) -> Result<(), String> {
-        if amount == 0 {
-            return Err("Invalid amount".into());
-        }
-
-        let new_balance = if deposit {
-            self.balance.checked_add(amount).ok_or("Balance overflow")?
-        } else {
-            self.balance.checked_sub(amount).ok_or_else(|| {
-                format!("Insufficient funds: balance is {}", money(self.balance as u128))
-            })?
-        };
-
-        if new_balance > MAX_BALANCE {
-            return Err("Maximum balance limit exceeded".into());
-        }
-
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "System clock error")?
-            .as_secs();
-
-        self.balance = new_balance;
-
-        self.history.push(Transaction {
-            deposit,
-            amount,
-            balance: new_balance,
-            time,
-        });
-
-        Ok(())
-    }
-
-    fn total(&self, deposit: bool) -> u128 {
-        self.history
-            .iter()
-            .filter(|t| t.deposit == deposit)
-            .map(|t| t.amount as u128)
-            .sum()
-    }
-
-    fn save(&self) -> io::Result<()> {
-        let mut data = String::from("RUSTBANK|1\n");
-
-        for t in &self.history {
-            data.push_str(&format!(
-                "{}|{}|{}\n",
-                if t.deposit { "D" } else { "W" },
-                t.amount,
-                t.time
-            ));
-        }
-
-        fs::write(TEMP, data)?;
-
-        if Path::new(FILE).exists() {
-            if Path::new(BACKUP).exists() {
-                fs::remove_file(BACKUP)?;
-            }
-
-            fs::rename(FILE, BACKUP)?;
-        }
-
-        if let Err(error) = fs::rename(TEMP, FILE) {
-            if Path::new(BACKUP).exists() {
-                let _ = fs::rename(BACKUP, FILE);
-            }
-            return Err(error);
-        }
-
-        if Path::new(BACKUP).exists() {
-            fs::remove_file(BACKUP)?;
-        }
-
-        Ok(())
-    }
-
-    fn load() -> io::Result<Self> {
-        if !Path::new(FILE).exists() && Path::new(BACKUP).exists() {
-            fs::rename(BACKUP, FILE)?;
-        }
-
-        let data = match fs::read_to_string(FILE) {
-            Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(e) => return Err(e),
-        };
-
-        let mut lines = data.lines();
-
-        if lines.next() != Some("RUSTBANK|1") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid or unsupported database format",
-            ));
-        }
-
-        let mut account = Self::default();
-
-        for (index, line) in lines.enumerate() {
-            let parts: Vec<&str> = line.split('|').collect();
-
-            let [kind, amount, time] = parts.as_slice() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Corrupted transaction at line {}", index + 2),
-                ));
-            };
-
-            let deposit = match *kind {
-                "D" => true,
-                "W" => false,
-                _ => return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid transaction type",
-                )),
-            };
-
-            let amount: u64 = amount.parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid transaction amount")
-            })?;
-
-            let time: u64 = time.parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid transaction timestamp")
-            })?;
-
-            let previous_time = SystemTime::now();
-
-            account.apply_loaded(deposit, amount, time, previous_time)?;
-        }
-
-        Ok(account)
-    }
-
-    fn apply_loaded(
-        &mut self,
-        deposit: bool,
-        amount: u64,
-        time: u64,
-        _: SystemTime,
-    ) -> io::Result<()> {
-        let balance = if deposit {
-            self.balance.checked_add(amount)
-        } else {
-            self.balance.checked_sub(amount)
-        };
-
-        let balance = balance.filter(|&b| amount > 0 && b <= MAX_BALANCE)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid transaction history or balance",
-                )
-            })?;
-
-        self.balance = balance;
-
-        self.history.push(Transaction {
-            deposit,
-            amount,
-            balance,
-            time,
-        });
-
-        Ok(())
-    }
+fn save(h: &[Tx]) -> io::Result<()> {
+    let data: String = h.iter()
+        .map(|&(d, a, t)| format!("{}|{a}|{t}\n", if d { "D" } else { "W" }))
+        .collect();
+    fs::write(TEMP, data)?;
+    fs::rename(TEMP, FILE)
 }
 
-fn ask(message: &str) -> io::Result<Option<String>> {
-    print!("{message}");
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-
-    if io::stdin().read_line(&mut input)? == 0 {
-        return Ok(None);
-    }
-
-    Ok(Some(input.trim().to_string()))
-}
-
-fn show_history(account: &Account) {
-    if account.history.is_empty() {
-        println!("No transactions yet.");
-        return;
-    }
-
-    println!("\n{:<12} {:<12} {:>12} {:>14}", "TYPE", "TIMESTAMP", "AMOUNT", "BALANCE");
-    println!("{}", "-".repeat(54));
-
-    for t in account.history.iter().rev().take(20) {
-        println!(
-            "{:<12} {:<12} {:>12} {:>14}",
-            if t.deposit { "Deposit" } else { "Withdrawal" },
-            t.time,
-            money(t.amount as u128),
-            money(t.balance as u128)
-        );
-    }
-}
-
-fn show_stats(account: &Account) {
-    println!("\n========== ACCOUNT STATISTICS ==========");
-    println!("Current balance : {}", money(account.balance as u128));
-    println!("Total deposited : {}", money(account.total(true)));
-    println!("Total withdrawn : {}", money(account.total(false)));
-    println!("Transactions    : {}", account.history.len());
-    println!("========================================");
+fn ask(msg: &str) -> Option<String> {
+    print!("{msg}");
+    io::stdout().flush().ok()?;
+    let mut s = String::new();
+    (io::stdin().read_line(&mut s).ok()? > 0).then(|| s.trim().to_string())
 }
 
 fn main() -> io::Result<()> {
-    let mut account = match Account::load() {
-        Ok(account) => account,
-        Err(error) => {
-            eprintln!("Database error: {error}");
-            return Err(error);
-        }
-    };
+    let mut hist = load().map_err(|e| { eprintln!("Database error: {e}"); e })?;
 
     loop {
-        println!("\n================================");
-        println!("          RUSTBANK");
-        println!("================================");
-        println!("Balance: {}", money(account.balance as u128));
-        println!("--------------------------------");
-        println!("1. Deposit");
-        println!("2. Withdraw");
-        println!("3. Statistics");
-        println!("4. Transaction History");
-        println!("5. Exit");
-        println!("--------------------------------");
-
-        let Some(choice) = ask("Select option: ")? else {
-            break;
-        };
+        println!("\n=== RUSTBANK === Balance: {}", money(balance(&hist)));
+        println!("1. Deposit  2. Withdraw  3. Statistics  4. History  5. Exit");
+        let Some(choice) = ask("Select option: ") else { break };
 
         match choice.as_str() {
             "1" | "2" => {
-                let Some(input) = ask("Enter amount (₹): ")? else {
-                    break;
+                let Some(input) = ask("Enter amount (₹): ") else { break };
+                let Some(amt) = parse_amount(&input) else {
+                    println!("Invalid amount (e.g. 100 or 100.50, max ₹1,000,000,000)");
+                    continue;
                 };
-
-                let amount = match parse_amount(&input) {
-                    Ok(amount) => amount,
-                    Err(error) => {
-                        println!("Error: {error}");
-                        continue;
-                    }
-                };
-
-                let mut updated = account.clone();
-
-                match updated.apply(choice == "1", amount) {
-                    Ok(()) => match updated.save() {
-                        Ok(()) => {
-                            account = updated;
-                            println!("\nTransaction successful!");
-                            println!("New balance: {}", money(account.balance as u128));
-                        }
-                        Err(error) => {
-                            println!("Transaction not committed: {error}");
-                        }
-                    },
-                    Err(error) => println!("Transaction failed: {error}"),
+                let dep = choice == "1";
+                if apply(balance(&hist), dep, amt).is_none() {
+                    println!("Failed: insufficient funds or balance limit exceeded");
+                    continue;
+                }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                hist.push((dep, amt, now));
+                match save(&hist) {
+                    Ok(()) => println!("Success! New balance: {}", money(balance(&hist))),
+                    Err(e) => { hist.pop(); println!("Transaction not committed: {e}"); }
                 }
             }
-
-            "3" => show_stats(&account),
-
-            "4" => show_history(&account),
-
-            "5" => {
-                println!("Thank you for banking with RustBank!");
-                break;
+            "3" => {
+                let total = |d| hist.iter().filter(|t| t.0 == d).map(|t| t.1 as u128).sum::<u128>();
+                println!("Deposited: {}.{:02}", total(true) / 100, total(true) % 100);
+                println!("Withdrawn: {}.{:02}", total(false) / 100, total(false) % 100);
+                println!("Transactions: {}", hist.len());
             }
-
+            "4" => {
+                if hist.is_empty() { println!("No transactions yet."); }
+                let mut bal = balance(&hist);
+                for &(d, a, t) in hist.iter().rev().take(20) {
+                    println!("{:<11} {t:<11} {:>12} {:>14}",
+                        if d { "Deposit" } else { "Withdrawal" }, money(a), money(bal));
+                    bal = if d { bal - a } else { bal + a };
+                }
+            }
+            "5" => { println!("Thank you for banking with RustBank!"); break; }
             _ => println!("Invalid choice. Select 1-5."),
         }
     }
-
     Ok(())
 }
