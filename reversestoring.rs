@@ -1,18 +1,14 @@
+use std::cmp::Reverse;
+
 fn main() {
-    let mut numbers = vec![45, 12, 89, 3, 67, 23];
-    numbers.sort_unstable_by(|a, b| b.cmp(a));
+    let mut numbers = [45, 12, 89, 3, 67, 23];
+    numbers.sort_unstable_by_key(|&n| Reverse(n));
 
     println!("Reverse sorted numbers:");
-    println!("{}", numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" "));
+    println!("{}", numbers.map(|n| n.to_string()).join(" "));
 
-    let mut names = vec![
-        String::from("Alice"),
-        String::from("Charlie"),
-        String::from("Bob"),
-        String::from("David"),
-    ];
-
-    names.sort_unstable_by(|a, b| b.cmp(a));
+    let mut names = ["Alice", "Charlie", "Bob", "David"];
+    names.sort_unstable_by_key(|&name| Reverse(name));
 
     println!("\nReverse sorted names:");
     println!("{}", names.join("\n"));
