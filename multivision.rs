@@ -1,72 +1,88 @@
 use std::io::{self, Write};
 
 fn main() {
-    println!("=== Multivision — Multiply & Divide ===\n");
+    println!("=== Multivision: Multiply & Divide ===");
+    println!("Type 'q' at any prompt to quit.\n");
 
-    loop {
-        let num1 = read_number("Enter first number:");
-        let num2 = read_number("Enter second number:");
-
-        let product = num1 * num2;
-        println!("\n{} * {} = {}", fmt(num1), fmt(num2), fmt(product));
-
-        if num2 == 0.0 {
-            println!("{} / {} = undefined (division by zero)", fmt(num1), fmt(num2));
-        } else {
-            let quotient = num1 / num2;
-            println!("{} / {} = {}", fmt(num1), fmt(num2), fmt(quotient));
-        }
-
-        if !ask_yes_no("\nRun again? (y/n):") {
-            println!("Goodbye!");
-            break;
-        }
+    while run_once().is_some() {
         println!();
     }
+
+    println!("\nGoodbye!");
 }
 
-fn read_number(prompt: &str) -> f64 {
-    loop {
-        print!("{} ", prompt);
-        io::stdout().flush().ok();
+fn run_once() -> Option<()> {
+    let a = read_number("Enter first number:")?;
+    let b = read_number("Enter second number:")?;
 
-        let mut input = String::new();
+    println!("\n{} * {} = {}", fmt(a), fmt(b), describe(a * b));
 
-        match io::stdin().read_line(&mut input) {
-            Ok(0) => {
-                println!("\nNo more input. Exiting.");
-                std::process::exit(0);
-            }
-            Ok(_) => {
-                let trimmed = input.trim();
-                match trimmed.parse::<f64>() {
-                    Ok(value) if value.is_finite() => return value,
-                    Ok(_) => println!("Please enter a finite number (no infinity/NaN)."),
-                    Err(_) => println!("Invalid number: \"{}\". Try again.", trimmed),
-                }
-            }
-            Err(e) => println!("Error reading input: {e}. Try again."),
-        }
-    }
+    let quotient = if b == 0.0 {
+        "undefined (division by zero)".to_string()
+    } else {
+        describe(a / b)
+    };
+    println!("{} / {} = {}", fmt(a), fmt(b), quotient);
+
+    ask_yes_no("\nRun again? (y/n):")?.then_some(())
 }
 
-fn ask_yes_no(prompt: &str) -> bool {
-    print!("{} ", prompt);
+fn prompt_line(prompt: &str) -> Option<String> {
+    print!("{prompt} ");
     io::stdout().flush().ok();
 
     let mut input = String::new();
-    if io::stdin().read_line(&mut input).is_ok() {
-        matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
-    } else {
-        false
+    match io::stdin().read_line(&mut input) {
+        Ok(0) => None,
+        Ok(_) => {
+            let input = input.trim().to_lowercase();
+            (input != "q" && input != "quit").then_some(input)
+        }
+        Err(e) => {
+            eprintln!("Error reading input: {e}");
+            None
+        }
     }
 }
 
-/// Formats a number without trailing zeros (e.g. 6 instead of 6.0000).
-fn fmt(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
+fn read_number(prompt: &str) -> Option<f64> {
+    loop {
+        let input = prompt_line(prompt)?;
+        match input.parse::<f64>() {
+            Ok(value) if value.is_finite() => return Some(value),
+            _ => println!("Invalid number: \"{input}\". Try again."),
+        }
+    }
+}
+
+fn ask_yes_no(prompt: &str) -> Option<bool> {
+    loop {
+        match prompt_line(prompt)?.as_str() {
+            "y" | "yes" => return Some(true),
+            "n" | "no" => return Some(false),
+            _ => println!("Please enter 'y' or 'n'."),
+        }
+    }
+}
+
+fn describe(n: f64) -> String {
+    if n.is_finite() {
+        fmt(n)
     } else {
-        format!("{:.4}", n).trim_end_matches('0').trim_end_matches('.').to_string()
+        "out of range".to_string()
+    }
+}
+
+fn fmt(n: f64) -> String {
+    if n == 0.0 {
+        return "0".to_string();
+    }
+
+    let rounded: f64 = format!("{n:.11e}").parse().unwrap_or(n);
+
+    if (1e-6..1e15).contains(&rounded.abs()) {
+        rounded.to_string()
+    } else {
+        format!("{rounded:e}")
     }
 }
