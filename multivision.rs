@@ -1,72 +1,60 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 
-fn main() {
+fn main() -> io::Result<()> {
     println!("=== Multivision: Multiply & Divide ===");
-    println!("Type 'q' at any prompt to quit.\n");
+    println!("Enter two numbers separated by a space, or 'q' to quit.");
 
-    while run_once().is_some() {
-        println!();
+    let mut lines = io::stdin().lock().lines();
+
+    loop {
+        print!("\n> ");
+        io::stdout().flush()?;
+
+        let Some(line) = lines.next().transpose()? else {
+            break;
+        };
+        let input = line.trim();
+
+        if input.eq_ignore_ascii_case("q") || input.eq_ignore_ascii_case("quit") {
+            break;
+        }
+
+        match parse_pair(input) {
+            Some((a, b)) => print_results(a, b),
+            None => println!("Please enter two valid numbers, e.g. 12 4"),
+        }
     }
 
     println!("\nGoodbye!");
+    Ok(())
 }
 
-fn run_once() -> Option<()> {
-    let a = read_number("Enter first number:")?;
-    let b = read_number("Enter second number:")?;
+fn parse_pair(input: &str) -> Option<(f64, f64)> {
+    let mut numbers = input
+        .split_whitespace()
+        .map(|s| s.parse::<f64>().ok().filter(|n| n.is_finite()));
 
-    println!("\n{} * {} = {}", fmt(a), fmt(b), describe(a * b));
+    match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(Some(a)), Some(Some(b)), None) => Some((a, b)),
+        _ => None,
+    }
+}
 
+fn print_results(a: f64, b: f64) {
+    let product = describe(a * b, a == 0.0 || b == 0.0);
     let quotient = if b == 0.0 {
         "undefined (division by zero)".to_string()
     } else {
-        describe(a / b)
+        describe(a / b, a == 0.0)
     };
-    println!("{} / {} = {}", fmt(a), fmt(b), quotient);
 
-    ask_yes_no("\nRun again? (y/n):")?.then_some(())
+    let (a, b) = (fmt(a), fmt(b));
+    println!("{a} * {b} = {product}");
+    println!("{a} / {b} = {quotient}");
 }
 
-fn prompt_line(prompt: &str) -> Option<String> {
-    print!("{prompt} ");
-    io::stdout().flush().ok();
-
-    let mut input = String::new();
-    match io::stdin().read_line(&mut input) {
-        Ok(0) => None,
-        Ok(_) => {
-            let input = input.trim().to_lowercase();
-            (input != "q" && input != "quit").then_some(input)
-        }
-        Err(e) => {
-            eprintln!("Error reading input: {e}");
-            None
-        }
-    }
-}
-
-fn read_number(prompt: &str) -> Option<f64> {
-    loop {
-        let input = prompt_line(prompt)?;
-        match input.parse::<f64>() {
-            Ok(value) if value.is_finite() => return Some(value),
-            _ => println!("Invalid number: \"{input}\". Try again."),
-        }
-    }
-}
-
-fn ask_yes_no(prompt: &str) -> Option<bool> {
-    loop {
-        match prompt_line(prompt)?.as_str() {
-            "y" | "yes" => return Some(true),
-            "n" | "no" => return Some(false),
-            _ => println!("Please enter 'y' or 'n'."),
-        }
-    }
-}
-
-fn describe(n: f64) -> String {
-    if n.is_finite() {
+fn describe(n: f64, zero_expected: bool) -> String {
+    if n.is_finite() && (n != 0.0 || zero_expected) {
         fmt(n)
     } else {
         "out of range".to_string()
@@ -78,7 +66,11 @@ fn fmt(n: f64) -> String {
         return "0".to_string();
     }
 
-    let rounded: f64 = format!("{n:.11e}").parse().unwrap_or(n);
+    let rounded = format!("{n:.11e}")
+        .parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite())
+        .unwrap_or(n);
 
     if (1e-6..1e15).contains(&rounded.abs()) {
         rounded.to_string()
