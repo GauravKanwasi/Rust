@@ -1,85 +1,124 @@
-use std::io::{self, Write};
+use std::fmt;
+use std::io::{self, BufRead, Write};
+use std::str::FromStr;
 
-/// Shows a prompt and reads one trimmed line.
-/// Returns None if the user types "q" or input ends.
-fn prompt(message: &str) -> Option<String> {
-    print!("{message}: ");
-    io::stdout().flush().expect("Failed to flush stdout");
-
-    let mut input = String::new();
-    let bytes = io::stdin()
-        .read_line(&mut input)
-        .expect("Failed to read line");
-    let input = input.trim();
-
-    if bytes == 0 || input.eq_ignore_ascii_case("q") {
-        None
-    } else {
-        Some(input.to_string())
-    }
+#[derive(Debug, Clone, Copy)]
+enum Operator {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
 }
 
-/// Keeps asking until the user enters a finite number.
-fn read_number(message: &str) -> Option<f64> {
-    loop {
-        match prompt(message)?.parse::<f64>() {
-            Ok(n) if n.is_finite() => return Some(n),
-            _ => println!("That's not a valid number. Try again."),
+#[derive(Debug, PartialEq)]
+enum CalcError {
+    BadFormat,
+    BadNumber(String),
+    BadOperator(String),
+    NoPreviousResult,
+    DivideByZero,
+    NotFinite,
+}
+
+impl fmt::Display for CalcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadFormat => write!(f, "Use `6 * 7`, or `* 7` to continue."),
+            Self::BadNumber(s) => write!(f, "`{s}` is not a valid number."),
+            Self::BadOperator(s) => write!(f, "`{s}` is not a supported operator."),
+            Self::NoPreviousResult => write!(f, "There is no previous result yet."),
+            Self::DivideByZero => write!(f, "Cannot divide by zero."),
+            Self::NotFinite => write!(f, "Result is not a finite number."),
         }
     }
 }
 
-/// Keeps asking until the user enters a supported operator.
-fn read_operator() -> Option<char> {
-    loop {
-        match prompt("Operator (+, -, *, /)")?.as_str() {
-            "+" => return Some('+'),
-            "-" => return Some('-'),
-            "*" => return Some('*'),
-            "/" => return Some('/'),
-            _ => println!("Unknown operator. Try again."),
+impl FromStr for Operator {
+    type Err = CalcError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "+" => Ok(Self::Add),
+            "-" => Ok(Self::Sub),
+            "*" => Ok(Self::Mul),
+            "/" => Ok(Self::Div),
+            "%" => Ok(Self::Rem),
+            "^" => Ok(Self::Pow),
+            _ => Err(CalcError::BadOperator(s.to_string())),
         }
     }
 }
 
-/// Pure calculation logic, kept separate from input and output.
-fn calculate(a: f64, operator: char, b: f64) -> Result<f64, &'static str> {
-    let result = match operator {
-        '+' => a + b,
-        '-' => a - b,
-        '*' => a * b,
-        '/' if b == 0.0 => return Err("Cannot divide by zero."),
-        '/' => a / b,
-        _ => return Err("Invalid operator."),
+impl Operator {
+    fn apply(self, a: f64, b: f64) -> Result<f64, CalcError> {
+        let result = match self {
+            Self::Div | Self::Rem if b == 0.0 => return Err(CalcError::DivideByZero),
+            Self::Add => a + b,
+            Self::Sub => a - b,
+            Self::Mul => a * b,
+            Self::Div => a / b,
+            Self::Rem => a % b,
+            Self::Pow => a.powf(b),
+        };
+
+        if result.is_finite() {
+            Ok(result)
+        } else {
+            Err(CalcError::NotFinite)
+        }
+    }
+}
+
+fn parse_number(s: &str) -> Result<f64, CalcError> {
+    s.parse()
+        .ok()
+        .filter(|n: &f64| n.is_finite())
+        .ok_or_else(|| CalcError::BadNumber(s.to_string()))
+}
+
+fn evaluate(line: &str, previous: Option<f64>) -> Result<f64, CalcError> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+
+    let (a, op, b) = match tokens[..] {
+        [a, op, b] => (parse_number(a)?, op, b),
+        [op, b] => (previous.ok_or(CalcError::NoPreviousResult)?, op, b),
+        _ => return Err(CalcError::BadFormat),
     };
 
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err("Result is too large.")
-    }
+    op.parse::<Operator>()?.apply(a, parse_number(b)?)
 }
 
-/// One full calculation. Returns None when the user wants to quit.
-fn run_once() -> Option<()> {
-    let a = read_number("First number")?;
-    let operator = read_operator()?;
-    let b = read_number("Second number")?;
-
-    match calculate(a, operator, b) {
-        Ok(result) => println!("{a} {operator} {b} = {result}\n"),
-        Err(e) => println!("Error: {e}\n"),
-    }
-    Some(())
-}
-
-fn main() {
+fn main() -> io::Result<()> {
     println!("--- Rust Match Calculator ---");
-    println!("Type 'q' at any prompt to quit.\n");
+    println!("Examples: `6 * 7`, then `+ 8`. Type `c` to clear, `q` to quit.\n");
 
-    while run_once().is_some() {}
+    let mut lines = io::stdin().lock().lines();
+    let mut previous = None;
+
+    loop {
+        print!("> ");
+        io::stdout().flush()?;
+
+        let Some(line) = lines.next() else { break };
+
+        match line?.trim() {
+            "q" | "Q" => break,
+            "c" | "C" => previous = None,
+            "" => {}
+            input => match evaluate(input, previous) {
+                Ok(result) => {
+                    println!("= {result}");
+                    previous = Some(result);
+                }
+                Err(e) => println!("Error: {e}"),
+            },
+        }
+    }
 
     println!("Goodbye!");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -87,17 +126,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn basic_operations() {
-        assert_eq!(calculate(6.0, '+', 3.0), Ok(9.0));
-        assert_eq!(calculate(6.0, '-', 3.0), Ok(3.0));
-        assert_eq!(calculate(6.0, '*', 3.0), Ok(18.0));
-        assert_eq!(calculate(6.0, '/', 3.0), Ok(2.0));
+    fn operations() {
+        assert_eq!(evaluate("6 + 3", None), Ok(9.0));
+        assert_eq!(evaluate("6 - 3", None), Ok(3.0));
+        assert_eq!(evaluate("6 * 3", None), Ok(18.0));
+        assert_eq!(evaluate("6 / 3", None), Ok(2.0));
+        assert_eq!(evaluate("7 % 3", None), Ok(1.0));
+        assert_eq!(evaluate("2 ^ 3", None), Ok(8.0));
+        assert_eq!(evaluate("+ 1", Some(4.0)), Ok(5.0));
     }
 
     #[test]
     fn errors() {
-        assert!(calculate(1.0, '/', 0.0).is_err());
-        assert!(calculate(1.0, '%', 2.0).is_err());
-        assert!(calculate(f64::MAX, '*', 2.0).is_err());
+        assert_eq!(evaluate("1 / 0", None), Err(CalcError::DivideByZero));
+        assert_eq!(evaluate("+ 1", None), Err(CalcError::NoPreviousResult));
+        assert_eq!(evaluate("1", None), Err(CalcError::BadFormat));
+        assert_eq!(evaluate("10 ^ 1000", None), Err(CalcError::NotFinite));
     }
 }
