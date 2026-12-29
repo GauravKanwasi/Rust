@@ -4,10 +4,65 @@ use std::io::{self, BufRead, Write};
 /// Limits recursion so that input like `((((((...` cannot overflow the stack.
 const MAX_DEPTH: usize = 100;
 
+const HELP: &str = "\
+Operators:  + - * / % ^ and parentheses
+Functions:  sqrt abs ln log (base 10) sin cos tan (radians) floor ceil round
+Values:     pi, e, ans (previous result)
+Shortcuts:  `* 7` or `- 7` continues from the previous result
+Commands:   h = help, c = clear, q = quit";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Func {
+    Sqrt,
+    Abs,
+    Ln,
+    Log,
+    Sin,
+    Cos,
+    Tan,
+    Floor,
+    Ceil,
+    Round,
+}
+
+impl Func {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "sqrt" => Self::Sqrt,
+            "abs" => Self::Abs,
+            "ln" => Self::Ln,
+            "log" => Self::Log,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "round" => Self::Round,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, x: f64) -> Result<f64, CalcError> {
+        finite(match self {
+            Self::Sqrt => x.sqrt(),
+            Self::Abs => x.abs(),
+            Self::Ln => x.ln(),
+            Self::Log => x.log10(),
+            Self::Sin => x.sin(),
+            Self::Cos => x.cos(),
+            Self::Tan => x.tan(),
+            Self::Floor => x.floor(),
+            Self::Ceil => x.ceil(),
+            Self::Round => x.round(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Token {
     Number(f64),
     Ans,
+    Func(Func),
     Op(char),
     Open,
     Close,
@@ -16,6 +71,8 @@ enum Token {
 #[derive(Debug, PartialEq)]
 enum CalcError {
     BadFormat,
+    UnclosedParen,
+    MissingParen,
     BadNumber(String),
     UnknownInput(String),
     NoPreviousResult,
@@ -28,17 +85,23 @@ impl fmt::Display for CalcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadFormat => write!(f, "Incomplete or malformed expression."),
+            Self::UnclosedParen => write!(f, "Missing `)`."),
+            Self::MissingParen => write!(f, "Functions need parentheses, like `sqrt(9)`."),
             Self::BadNumber(s) => write!(f, "`{s}` is not a valid number."),
-            Self::UnknownInput(s) => write!(f, "`{s}` is not recognized."),
+            Self::UnknownInput(s) => write!(f, "`{s}` is not recognized. Type `h` for help."),
             Self::NoPreviousResult => write!(f, "There is no previous result yet."),
             Self::DivideByZero => write!(f, "Cannot divide by zero."),
-            Self::NotFinite => write!(f, "Result is not a finite number."),
+            Self::NotFinite => write!(f, "Result is undefined or too large."),
             Self::TooDeep => write!(f, "Expression is nested too deeply."),
         }
     }
 }
 
 impl std::error::Error for CalcError {}
+
+fn finite(x: f64) -> Result<f64, CalcError> {
+    x.is_finite().then_some(x).ok_or(CalcError::NotFinite)
+}
 
 fn tokenize(input: &str) -> Result<Vec<Token>, CalcError> {
     let mut tokens = Vec::new();
@@ -52,10 +115,16 @@ fn tokenize(input: &str) -> Result<Vec<Token>, CalcError> {
             '0'..='9' | '.' => lex_number(rest)?,
             _ if c.is_alphabetic() => {
                 let len = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
-                match &rest[..len] {
-                    "ans" => (Token::Ans, len),
-                    word => return Err(CalcError::UnknownInput(word.to_string())),
-                }
+                let word = &rest[..len];
+                let token = match word.to_ascii_lowercase().as_str() {
+                    "ans" => Token::Ans,
+                    "pi" => Token::Number(std::f64::consts::PI),
+                    "e" => Token::Number(std::f64::consts::E),
+                    name => Func::from_name(name)
+                        .map(Token::Func)
+                        .ok_or_else(|| CalcError::UnknownInput(word.to_string()))?,
+                };
+                (token, len)
             }
             _ => return Err(CalcError::UnknownInput(c.to_string())),
         };
@@ -100,7 +169,7 @@ fn binding_power(op: char) -> (u8, u8) {
 }
 
 fn apply(op: char, a: f64, b: f64) -> Result<f64, CalcError> {
-    let result = match op {
+    finite(match op {
         '/' | '%' if b == 0.0 => return Err(CalcError::DivideByZero),
         '+' => a + b,
         '-' => a - b,
@@ -109,26 +178,17 @@ fn apply(op: char, a: f64, b: f64) -> Result<f64, CalcError> {
         '%' => a % b,
         '^' => a.powf(b),
         _ => return Err(CalcError::UnknownInput(op.to_string())),
-    };
-
-    result.is_finite().then_some(result).ok_or(CalcError::NotFinite)
+    })
 }
 
 struct Parser {
-    tokens: std::vec::IntoIter<Token>,
-    peeked: Option<Token>,
+    tokens: std::iter::Peekable<std::vec::IntoIter<Token>>,
     previous: Option<f64>,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>, previous: Option<f64>) -> Self {
-        let mut tokens = tokens.into_iter();
-        let peeked = tokens.next();
-        Self { tokens, peeked, previous }
-    }
-
-    fn advance(&mut self) -> Option<Token> {
-        std::mem::replace(&mut self.peeked, self.tokens.next())
+        Self { tokens: tokens.into_iter().peekable(), previous }
     }
 
     fn previous(&self) -> Result<f64, CalcError> {
@@ -142,12 +202,12 @@ impl Parser {
             None => self.operand(depth)?,
         };
 
-        while let Some(Token::Op(op)) = self.peeked {
+        while let Some(&Token::Op(op)) = self.tokens.peek() {
             let (left_power, right_power) = binding_power(op);
             if left_power < min {
                 break;
             }
-            self.advance();
+            self.tokens.next();
             let right = self.expression(None, right_power, depth + 1)?;
             left = apply(op, left, right)?;
         }
@@ -160,20 +220,28 @@ impl Parser {
             return Err(CalcError::TooDeep);
         }
 
-        match self.advance() {
+        match self.tokens.next() {
             Some(Token::Number(n)) => Ok(n),
             Some(Token::Ans) => self.previous(),
             // Unary signs bind looser than `^`, so -2^2 is -4.
             Some(Token::Op('-')) => Ok(-self.expression(None, 5, depth + 1)?),
             Some(Token::Op('+')) => self.expression(None, 5, depth + 1),
-            Some(Token::Open) => {
-                let value = self.expression(None, 0, depth + 1)?;
-                match self.advance() {
-                    Some(Token::Close) => Ok(value),
-                    _ => Err(CalcError::BadFormat),
-                }
-            }
+            Some(Token::Open) => self.group(depth),
+            Some(Token::Func(func)) => match self.tokens.next() {
+                Some(Token::Open) => func.apply(self.group(depth)?),
+                _ => Err(CalcError::MissingParen),
+            },
             _ => Err(CalcError::BadFormat),
+        }
+    }
+
+    /// Parses the rest of a group after its `(`.
+    fn group(&mut self, depth: usize) -> Result<f64, CalcError> {
+        let value = self.expression(None, 0, depth + 1)?;
+        match self.tokens.next() {
+            Some(Token::Close) => Ok(value),
+            None => Err(CalcError::UnclosedParen),
+            Some(_) => Err(CalcError::BadFormat),
         }
     }
 }
@@ -194,16 +262,29 @@ fn evaluate(line: &str, previous: Option<f64>) -> Result<f64, CalcError> {
     let start = if continues { Some(parser.previous()?) } else { None };
     let result = parser.expression(start, 0, 0)?;
 
-    match parser.peeked {
+    match parser.tokens.next() {
         None => Ok(result),
         Some(_) => Err(CalcError::BadFormat),
     }
 }
 
+/// Shows 15 significant digits, so `0.1 + 0.2` prints as `0.3`.
+/// Only the display is rounded; `ans` keeps full precision.
+fn format_number(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_string(); // also hides `-0`
+    }
+    let rounded: f64 = format!("{x:.14e}").parse().unwrap_or(x);
+    if (1e-9..1e15).contains(&rounded.abs()) {
+        rounded.to_string()
+    } else {
+        format!("{rounded:e}")
+    }
+}
+
 fn main() -> io::Result<()> {
     println!("--- Rust Calculator ---");
-    println!("Examples: `2 + 3 * 4`, `(1+2)^2`, `* 7`, `ans / 2`");
-    println!("Type `c` to clear, `q` to quit.\n");
+    println!("{HELP}\n");
 
     let mut lines = io::stdin().lock().lines();
     let mut previous = None;
@@ -216,11 +297,15 @@ fn main() -> io::Result<()> {
 
         match line?.trim() {
             "q" | "Q" => break,
-            "c" | "C" => previous = None,
+            "h" | "H" => println!("{HELP}"),
+            "c" | "C" => {
+                previous = None;
+                println!("Cleared.");
+            }
             "" => {}
             input => match evaluate(input, previous) {
                 Ok(result) => {
-                    println!("= {result}");
+                    println!("= {}", format_number(result));
                     previous = Some(result);
                 }
                 Err(e) => println!("Error: {e}"),
@@ -250,6 +335,10 @@ mod tests {
             ("2 ^ -1", 0.5),
             ("-7 * 2", -14.0),
             ("1.5e3 + .5", 1500.5),
+            ("sqrt(16) ^ 2", 16.0),
+            ("-abs(-3)", -3.0),
+            ("LOG(1000)", 3.0),
+            ("floor(pi) + ceil(e)", 6.0),
         ] {
             assert_eq!(evaluate(input, None), Ok(expected), "{input}");
         }
@@ -269,10 +358,20 @@ mod tests {
         assert_eq!(evaluate("1 / 0", None), Err(CalcError::DivideByZero));
         assert_eq!(evaluate("+ 1", None), Err(CalcError::NoPreviousResult));
         assert_eq!(evaluate("10 ^ 1000", None), Err(CalcError::NotFinite));
+        assert_eq!(evaluate("sqrt(-1)", None), Err(CalcError::NotFinite));
+        assert_eq!(evaluate("sqrt 4", None), Err(CalcError::MissingParen));
+        assert_eq!(evaluate("(1", None), Err(CalcError::UnclosedParen));
         assert_eq!(evaluate("1.2.3", None), Err(CalcError::BadNumber("1.2.3".into())));
-        for input in ["1 +", "(1", "1)", "1 2", "2(3)"] {
+        for input in ["1 +", "1)", "1 2", "2(3)"] {
             assert_eq!(evaluate(input, None), Err(CalcError::BadFormat), "{input}");
         }
         assert_eq!(evaluate(&"(".repeat(100_000), None), Err(CalcError::TooDeep));
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(format_number(0.1 + 0.2), "0.3");
+        assert_eq!(format_number(-0.0), "0");
+        assert_eq!(format_number(1e300), "1e300");
     }
 }
