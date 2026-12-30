@@ -43,14 +43,20 @@ impl Func {
     }
 
     fn apply(self, x: f64) -> Result<f64, CalcError> {
+        // Floating-point noise from trig functions is treated as zero.
+        let noise = x.abs() * f64::EPSILON;
+        let snap = |y: f64| if y.abs() <= noise { 0.0 } else { y };
+
         finite(match self {
             Self::Sqrt => x.sqrt(),
             Self::Abs => x.abs(),
             Self::Ln => x.ln(),
             Self::Log => x.log10(),
-            Self::Sin => x.sin(),
-            Self::Cos => x.cos(),
-            Self::Tan => x.tan(),
+            Self::Sin => snap(x.sin()),
+            Self::Cos => snap(x.cos()),
+            // tan is undefined where cos is zero, such as at pi/2.
+            Self::Tan if snap(x.cos()) == 0.0 && x != 0.0 => return Err(CalcError::NotFinite),
+            Self::Tan => snap(x.tan()),
             Self::Floor => x.floor(),
             Self::Ceil => x.ceil(),
             Self::Round => x.round(),
@@ -339,6 +345,8 @@ mod tests {
             ("-abs(-3)", -3.0),
             ("LOG(1000)", 3.0),
             ("floor(pi) + ceil(e)", 6.0),
+            ("sin(pi)", 0.0),
+            ("cos(pi / 2)", 0.0),
         ] {
             assert_eq!(evaluate(input, None), Ok(expected), "{input}");
         }
@@ -359,6 +367,7 @@ mod tests {
         assert_eq!(evaluate("+ 1", None), Err(CalcError::NoPreviousResult));
         assert_eq!(evaluate("10 ^ 1000", None), Err(CalcError::NotFinite));
         assert_eq!(evaluate("sqrt(-1)", None), Err(CalcError::NotFinite));
+        assert_eq!(evaluate("tan(pi / 2)", None), Err(CalcError::NotFinite));
         assert_eq!(evaluate("sqrt 4", None), Err(CalcError::MissingParen));
         assert_eq!(evaluate("(1", None), Err(CalcError::UnclosedParen));
         assert_eq!(evaluate("1.2.3", None), Err(CalcError::BadNumber("1.2.3".into())));
